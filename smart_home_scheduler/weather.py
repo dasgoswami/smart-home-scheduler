@@ -1,155 +1,136 @@
-"""Weather service integration for smart home scheduling."""
-
-import logging
-import asyncio
-from datetime import datetime, timedelta
+import requests
 from typing import Dict, Any, Optional
-import aiohttp
+from datetime import datetime, timedelta
+
+from .logger import logger
 
 
-logger = logging.getLogger(__name__)
+class WeatherServiceError(Exception):
+    """Custom exception for weather service errors."""
+    pass
 
 
 class WeatherService:
     """Service for fetching weather data from external APIs."""
     
-    def __init__(self, api_key: str, location: str, provider: str = "openweathermap"):
+    def __init__(self, api_key: str, base_url: str = "http://api.openweathermap.org/data/2.5"):
         self.api_key = api_key
-        self.location = location
-        self.provider = provider
+        self.base_url = base_url
         self._cache = {}
-        self._cache_ttl = 600  # 10 minutes
-        
-        if provider == "openweathermap":
-            self.base_url = "https://api.openweathermap.org/data/2.5"
-        else:
-            raise ValueError(f"Unsupported weather provider: {provider}")
+        self._cache_duration = timedelta(minutes=30)
     
-    async def get_current_weather(self) -> Dict[str, Any]:
-        """Fetch current weather conditions."""
-        cache_key = "current_weather"
-        cached_data = self._get_cached_data(cache_key)
+    def get_current_weather(self, city: str) -> Dict[str, Any]:
+        """Get current weather for a city.
         
-        if cached_data:
-            return cached_data
-        
-        url = f"{self.base_url}/weather"
-        params = {
-            "q": self.location,
-            "appid": self.api_key,
-            "units": "metric"
-        }
-        
-        try:
-            async with aiohttp.ClientSession() as session:
-                async with session.get(url, params=params) as response:
-                    if response.status == 200:
-                        data = await response.json()
-                        weather_data = self._parse_current_weather(data)
-                        self._cache_data(cache_key, weather_data)
-                        return weather_data
-                    else:
-                        logger.error(f"Weather API error: {response.status}")
-                        return {}
-        except Exception as e:
-            logger.error(f"Failed to fetch weather data: {e}")
-            return {}
-    
-    async def get_forecast(self, hours: int = 24) -> Dict[str, Any]:
-        """Fetch weather forecast for specified hours ahead."""
-        cache_key = f"forecast_{hours}h"
-        cached_data = self._get_cached_data(cache_key)
-        
-        if cached_data:
-            return cached_data
-        
-        url = f"{self.base_url}/forecast"
-        params = {
-            "q": self.location,
-            "appid": self.api_key,
-            "units": "metric",
-            "cnt": min(hours // 3, 40)  # API returns 3-hour intervals
-        }
-        
-        try:
-            async with aiohttp.ClientSession() as session:
-                async with session.get(url, params=params) as response:
-                    if response.status == 200:
-                        data = await response.json()
-                        forecast_data = self._parse_forecast(data, hours)
-                        self._cache_data(cache_key, forecast_data)
-                        return forecast_data
-                    else:
-                        logger.error(f"Forecast API error: {response.status}")
-                        return {}
-        except Exception as e:
-            logger.error(f"Failed to fetch forecast data: {e}")
-            return {}
-    
-    def _parse_current_weather(self, data: Dict) -> Dict[str, Any]:
-        """Parse current weather API response."""
-        try:
-            return {
-                "temperature": data["main"]["temp"],
-                "humidity": data["main"]["humidity"],
-                "pressure": data["main"]["pressure"],
-                "description": data["weather"][0]["description"],
-                "condition": data["weather"][0]["main"].lower(),
-                "wind_speed": data["wind"].get("speed", 0),
-                "visibility": data.get("visibility", 10000) / 1000,  # Convert to km
-                "timestamp": datetime.fromtimestamp(data["dt"])
-            }
-        except KeyError as e:
-            logger.error(f"Failed to parse weather data: {e}")
-            return {}
-    
-    def _parse_forecast(self, data: Dict, hours: int) -> Dict[str, Any]:
-        """Parse forecast API response."""
-        try:
-            forecasts = []
-            for item in data["list"][:hours // 3]:
-                forecast = {
-                    "timestamp": datetime.fromtimestamp(item["dt"]),
-                    "temperature": item["main"]["temp"],
-                    "humidity": item["main"]["humidity"],
-                    "description": item["weather"][0]["description"],
-                    "condition": item["weather"][0]["main"].lower(),
-                    "precipitation_probability": item.get("pop", 0) * 100
-                }
-                forecasts.append(forecast)
+        Args:
+            city: City name
             
-            return {
-                "forecasts": forecasts,
-                "location": data["city"]["name"],
-                "updated_at": datetime.now()
+        Returns:
+            Dictionary containing weather data
+            
+        Raises:
+            WeatherServiceError: If API request fails
+        """
+        cache_key = f"current_{city}"
+        
+        # Check cache
+        if self._is_cached(cache_key):
+            logger.debug(f"Returning cached weather data for {city}")
+            return self._cache[cache_key]["data"]
+        
+        try:
+            url = f"{self.base_url}/weather"
+            params = {
+                "q": city,
+                "appid": self.api_key,
+                "units": "metric"
             }
+            
+            logger.info(f"Fetching current weather for {city}")
+            response = requests.get(url, params=params, timeout=10)
+            response.raise_for_status()
+            
+            weather_data = response.json()
+            
+            # Cache the result
+            self._cache[cache_key] = {
+                "data": weather_data,
+                "timestamp": datetime.now()
+            }
+            
+            logger.debug(f"Successfully fetched weather for {city}: {weather_data['main']['temp']}°C")
+            return weather_data
+            
+        except requests.exceptions.RequestException as e:
+            logger.error(f"Failed to fetch weather data for {city}: {e}")
+            raise WeatherServiceError(f"Weather API request failed: {e}")
         except KeyError as e:
-            logger.error(f"Failed to parse forecast data: {e}")
-            return {}
+            logger.error(f"Unexpected weather API response format: {e}")
+            raise WeatherServiceError(f"Invalid weather API response: {e}")
     
-    def _get_cached_data(self, key: str) -> Optional[Dict]:
-        """Get data from cache if still valid."""
-        if key in self._cache:
-            data, timestamp = self._cache[key]
-            if datetime.now() - timestamp < timedelta(seconds=self._cache_ttl):
-                return data
-        return None
+    def get_forecast(self, city: str, days: int = 5) -> Dict[str, Any]:
+        """Get weather forecast for a city.
+        
+        Args:
+            city: City name
+            days: Number of days to forecast (1-5)
+            
+        Returns:
+            Dictionary containing forecast data
+            
+        Raises:
+            WeatherServiceError: If API request fails
+        """
+        if not 1 <= days <= 5:
+            raise ValueError("Forecast days must be between 1 and 5")
+        
+        cache_key = f"forecast_{city}_{days}"
+        
+        # Check cache
+        if self._is_cached(cache_key):
+            logger.debug(f"Returning cached forecast data for {city}")
+            return self._cache[cache_key]["data"]
+        
+        try:
+            url = f"{self.base_url}/forecast"
+            params = {
+                "q": city,
+                "appid": self.api_key,
+                "units": "metric",
+                "cnt": days * 8  # 8 forecasts per day (3-hour intervals)
+            }
+            
+            logger.info(f"Fetching {days}-day forecast for {city}")
+            response = requests.get(url, params=params, timeout=10)
+            response.raise_for_status()
+            
+            forecast_data = response.json()
+            
+            # Cache the result
+            self._cache[cache_key] = {
+                "data": forecast_data,
+                "timestamp": datetime.now()
+            }
+            
+            logger.debug(f"Successfully fetched forecast for {city}: {len(forecast_data['list'])} entries")
+            return forecast_data
+            
+        except requests.exceptions.RequestException as e:
+            logger.error(f"Failed to fetch forecast for {city}: {e}")
+            raise WeatherServiceError(f"Forecast API request failed: {e}")
+        except KeyError as e:
+            logger.error(f"Unexpected forecast API response format: {e}")
+            raise WeatherServiceError(f"Invalid forecast API response: {e}")
     
-    def _cache_data(self, key: str, data: Dict) -> None:
-        """Store data in cache with timestamp."""
-        self._cache[key] = (data, datetime.now())
+    def _is_cached(self, key: str) -> bool:
+        """Check if data is cached and still valid."""
+        if key not in self._cache:
+            return False
+        
+        cached_time = self._cache[key]["timestamp"]
+        return datetime.now() - cached_time < self._cache_duration
     
-    def is_sunny(self, weather_data: Dict) -> bool:
-        """Check if weather conditions are sunny."""
-        condition = weather_data.get("condition", "").lower()
-        return condition in ["clear", "sunny"]
-    
-    def is_rainy(self, weather_data: Dict) -> bool:
-        """Check if weather conditions are rainy."""
-        condition = weather_data.get("condition", "").lower()
-        return condition in ["rain", "drizzle", "thunderstorm"]
-    
-    def is_cloudy(self, weather_data: Dict) -> bool:
-        """Check if weather conditions are cloudy."""
-        condition = weather_data.get("condition", "").lower()
-        return condition in ["clouds", "overcast", "partly cloudy"]
+    def clear_cache(self):
+        """Clear the weather data cache."""
+        logger.info("Clearing weather data cache")
+        self._cache.clear()

@@ -1,319 +1,246 @@
-"""Rule engine for device automation."""
-
-import logging
 from typing import Dict, Any, List, Optional
 from datetime import datetime, time
-from dataclasses import dataclass
+import yaml
+from pathlib import Path
 
-from .device import DeviceManager, Device
-
-logger = logging.getLogger(__name__)
-
-
-@dataclass
-class Condition:
-    """Represents a rule condition."""
-    type: str  # 'time', 'device_state', 'sensor', 'weather'
-    parameters: Dict[str, Any]
-    
-    def evaluate(self, context: Dict[str, Any]) -> bool:
-        """Evaluate the condition against current context."""
-        try:
-            if self.type == "time":
-                return self._evaluate_time_condition()
-            elif self.type == "device_state":
-                return self._evaluate_device_condition(context.get("devices"))
-            elif self.type == "sensor":
-                return self._evaluate_sensor_condition(context.get("sensors", {}))
-            else:
-                logger.warning(f"Unknown condition type: {self.type}")
-                return False
-        except Exception as e:
-            logger.error(f"Error evaluating condition {self.type}: {e}")
-            return False
-    
-    def _evaluate_time_condition(self) -> bool:
-        """Evaluate time-based condition."""
-        now = datetime.now()
-        
-        if "time_range" in self.parameters:
-            start_str, end_str = self.parameters["time_range"]
-            try:
-                start_time = datetime.strptime(start_str, "%H:%M").time()
-                end_time = datetime.strptime(end_str, "%H:%M").time()
-                current_time = now.time()
-                
-                if start_time <= end_time:
-                    return start_time <= current_time <= end_time
-                else:  # Crosses midnight
-                    return current_time >= start_time or current_time <= end_time
-            except ValueError as e:
-                logger.error(f"Invalid time format in condition: {e}")
-                return False
-        
-        if "weekdays" in self.parameters:
-            weekdays = self.parameters["weekdays"]
-            return now.weekday() in weekdays
-            
-        return True
-    
-    def _evaluate_device_condition(self, device_manager: Optional[DeviceManager]) -> bool:
-        """Evaluate device state condition."""
-        if not device_manager:
-            logger.error("No device manager provided for device condition")
-            return False
-            
-        device_id = self.parameters.get("device_id")
-        attribute = self.parameters.get("attribute")
-        operator = self.parameters.get("operator", "==")
-        value = self.parameters.get("value")
-        
-        if not all([device_id, attribute is not None, value is not None]):
-            logger.error(f"Missing required parameters for device condition: {self.parameters}")
-            return False
-            
-        device = device_manager.get_device(device_id)
-        if not device or not device.is_available():
-            logger.warning(f"Device {device_id} not available for condition evaluation")
-            return False
-            
-        device_value = device.get_state(attribute)
-        if device_value is None:
-            logger.warning(f"Attribute {attribute} not found for device {device_id}")
-            return False
-            
-        try:
-            if operator == "==":
-                return device_value == value
-            elif operator == "!=":
-                return device_value != value
-            elif operator == ">":
-                return float(device_value) > float(value)
-            elif operator == "<":
-                return float(device_value) < float(value)
-            elif operator == ">=":
-                return float(device_value) >= float(value)
-            elif operator == "<=":
-                return float(device_value) <= float(value)
-            else:
-                logger.error(f"Unknown operator: {operator}")
-                return False
-        except (ValueError, TypeError) as e:
-            logger.error(f"Error comparing values in device condition: {e}")
-            return False
-    
-    def _evaluate_sensor_condition(self, sensors: Dict[str, Any]) -> bool:
-        """Evaluate sensor-based condition."""
-        sensor_id = self.parameters.get("sensor_id")
-        operator = self.parameters.get("operator", "==")
-        value = self.parameters.get("value")
-        
-        if not all([sensor_id, value is not None]):
-            logger.error(f"Missing required parameters for sensor condition: {self.parameters}")
-            return False
-            
-        if sensor_id not in sensors:
-            logger.warning(f"Sensor {sensor_id} not found")
-            return False
-            
-        sensor_value = sensors[sensor_id]
-        
-        try:
-            if operator == "==":
-                return sensor_value == value
-            elif operator == ">":
-                return float(sensor_value) > float(value)
-            elif operator == "<":
-                return float(sensor_value) < float(value)
-            else:
-                logger.error(f"Unknown sensor operator: {operator}")
-                return False
-        except (ValueError, TypeError) as e:
-            logger.error(f"Error comparing sensor values: {e}")
-            return False
-
-
-@dataclass
-class Action:
-    """Represents a rule action."""
-    type: str  # 'device_control', 'notify'
-    parameters: Dict[str, Any]
-    
-    def execute(self, device_manager: DeviceManager) -> bool:
-        """Execute the action."""
-        try:
-            if self.type == "device_control":
-                return self._execute_device_action(device_manager)
-            elif self.type == "notify":
-                return self._execute_notify_action()
-            else:
-                logger.warning(f"Unknown action type: {self.type}")
-                return False
-        except Exception as e:
-            logger.error(f"Error executing action {self.type}: {e}")
-            return False
-    
-    def _execute_device_action(self, device_manager: DeviceManager) -> bool:
-        """Execute device control action."""
-        device_id = self.parameters.get("device_id")
-        command = self.parameters.get("command")
-        
-        if not all([device_id, command]):
-            logger.error(f"Missing required parameters for device action: {self.parameters}")
-            return False
-            
-        device = device_manager.get_device(device_id)
-        if not device:
-            return False
-            
-        if not device.is_available():
-            logger.warning(f"Skipping action for unavailable device {device_id}")
-            return False
-            
-        if command == "turn_on" and hasattr(device, 'turn_on'):
-            kwargs = {k: v for k, v in self.parameters.items() 
-                     if k not in ['device_id', 'command']}
-            return device.turn_on(**kwargs)
-        elif command == "turn_off" and hasattr(device, 'turn_off'):
-            return device.turn_off()
-        elif command == "set_temperature" and hasattr(device, 'set_temperature'):
-            temp = self.parameters.get("temperature")
-            if temp is not None:
-                return device.set_temperature(temp)
-        elif command == "set_state":
-            kwargs = {k: v for k, v in self.parameters.items() 
-                     if k not in ['device_id', 'command']}
-            return device.set_state(**kwargs)
-        else:
-            logger.error(f"Unknown or unsupported command: {command} for device {device_id}")
-            return False
-    
-    def _execute_notify_action(self) -> bool:
-        """Execute notification action."""
-        message = self.parameters.get("message", "Rule triggered")
-        level = self.parameters.get("level", "info")
-        
-        if level == "error":
-            logger.error(f"Rule notification: {message}")
-        elif level == "warning":
-            logger.warning(f"Rule notification: {message}")
-        else:
-            logger.info(f"Rule notification: {message}")
-            
-        return True
-
-
-class Rule:
-    """Represents an automation rule."""
-    
-    def __init__(self, rule_id: str, name: str, conditions: List[Condition], 
-                 actions: List[Action], enabled: bool = True):
-        self.id = rule_id
-        self.name = name
-        self.conditions = conditions
-        self.actions = actions
-        self.enabled = enabled
-        self._last_triggered: Optional[datetime] = None
-    
-    def evaluate_and_execute(self, context: Dict[str, Any]) -> bool:
-        """Evaluate conditions and execute actions if all conditions are met."""
-        if not self.enabled:
-            return False
-            
-        try:
-            # All conditions must be true
-            if not all(condition.evaluate(context) for condition in self.conditions):
-                return False
-                
-            logger.info(f"Rule '{self.name}' conditions met, executing actions")
-            
-            device_manager = context.get("devices")
-            if not device_manager:
-                logger.error("No device manager provided for rule execution")
-                return False
-                
-            success = True
-            for action in self.actions:
-                if not action.execute(device_manager):
-                    success = False
-                    
-            if success:
-                self._last_triggered = datetime.now()
-                
-            return success
-            
-        except Exception as e:
-            logger.error(f"Error evaluating/executing rule '{self.name}': {e}")
-            return False
-    
-    def get_last_triggered(self) -> Optional[datetime]:
-        """Get the last time this rule was triggered."""
-        return self._last_triggered
+from .device import DeviceManager
+from .weather import WeatherService, WeatherServiceError
+from .logger import logger
 
 
 class RuleEngine:
-    """Manages and executes automation rules."""
+    """Rule engine for evaluating conditions and executing device actions."""
     
-    def __init__(self, device_manager: DeviceManager):
+    def __init__(self, device_manager: DeviceManager, weather_service: Optional[WeatherService] = None):
         self.device_manager = device_manager
-        self._rules: Dict[str, Rule] = {}
+        self.weather_service = weather_service
+        self.rules = []
+    
+    def load_rules(self, config_path: str):
+        """Load rules from YAML configuration file.
         
-    def add_rule(self, rule: Rule):
-        """Add a rule to the engine."""
-        if rule.id in self._rules:
-            logger.warning(f"Rule {rule.id} already exists, replacing")
-        self._rules[rule.id] = rule
-        logger.info(f"Added rule: {rule.name} ({rule.id})")
-        
-    def remove_rule(self, rule_id: str) -> bool:
-        """Remove a rule from the engine."""
-        if rule_id in self._rules:
-            rule = self._rules.pop(rule_id)
-            logger.info(f"Removed rule: {rule.name} ({rule.id})")
-            return True
-        logger.error(f"Cannot remove non-existent rule: {rule_id}")
-        return False
-        
-    def execute_rules(self, context: Dict[str, Any] = None) -> Dict[str, bool]:
-        """Execute all enabled rules with current context."""
-        if context is None:
-            context = {}
+        Args:
+            config_path: Path to the YAML rules file
             
-        # Always include device manager in context
-        context["devices"] = self.device_manager
+        Raises:
+            FileNotFoundError: If config file doesn't exist
+            yaml.YAMLError: If config file is invalid YAML
+        """
+        try:
+            config_file = Path(config_path)
+            if not config_file.exists():
+                raise FileNotFoundError(f"Rules config file not found: {config_path}")
+            
+            logger.info(f"Loading rules from {config_path}")
+            with open(config_file, 'r') as f:
+                config_data = yaml.safe_load(f)
+            
+            if not isinstance(config_data, dict) or 'rules' not in config_data:
+                raise ValueError("Invalid rules config: missing 'rules' section")
+            
+            self.rules = config_data['rules']
+            logger.info(f"Loaded {len(self.rules)} rules from configuration")
+            
+        except yaml.YAMLError as e:
+            logger.error(f"Failed to parse YAML config: {e}")
+            raise
+        except Exception as e:
+            logger.error(f"Error loading rules: {e}")
+            raise
+    
+    def evaluate_rules(self, context: Optional[Dict[str, Any]] = None) -> List[Dict[str, Any]]:
+        """Evaluate all rules and return actions to execute.
         
-        results = {}
-        for rule_id, rule in self._rules.items():
+        Args:
+            context: Additional context data for rule evaluation
+            
+        Returns:
+            List of actions to execute
+        """
+        if not self.rules:
+            logger.warning("No rules loaded")
+            return []
+        
+        current_time = datetime.now()
+        actions = []
+        
+        # Build evaluation context
+        eval_context = {
+            'time': current_time.time(),
+            'hour': current_time.hour,
+            'minute': current_time.minute,
+            'weekday': current_time.weekday(),  # 0=Monday, 6=Sunday
+            'devices': {device.name: device.state for device in self.device_manager.devices.values()}
+        }
+        
+        if context:
+            eval_context.update(context)
+        
+        logger.debug(f"Evaluating {len(self.rules)} rules with context: {eval_context}")
+        
+        for i, rule in enumerate(self.rules):
             try:
-                results[rule_id] = rule.evaluate_and_execute(context)
+                if self._evaluate_conditions(rule.get('conditions', []), eval_context):
+                    rule_actions = rule.get('actions', [])
+                    actions.extend(rule_actions)
+                    logger.info(f"Rule {i+1} '{rule.get('name', 'unnamed')}' triggered - {len(rule_actions)} actions")
+                    
             except Exception as e:
-                logger.error(f"Failed to execute rule {rule_id}: {e}")
-                results[rule_id] = False
+                logger.error(f"Error evaluating rule {i+1}: {e}")
+                continue
+        
+        return actions
+    
+    def _evaluate_conditions(self, conditions: List[Dict[str, Any]], context: Dict[str, Any]) -> bool:
+        """Evaluate a list of conditions.
+        
+        Args:
+            conditions: List of condition dictionaries
+            context: Evaluation context
+            
+        Returns:
+            True if all conditions are met
+        """
+        if not conditions:
+            return True
+        
+        for condition in conditions:
+            if not self._evaluate_condition(condition, context):
+                return False
+        
+        return True
+    
+    def _evaluate_condition(self, condition: Dict[str, Any], context: Dict[str, Any]) -> bool:
+        """Evaluate a single condition.
+        
+        Args:
+            condition: Condition dictionary
+            context: Evaluation context
+            
+        Returns:
+            True if condition is met
+        """
+        condition_type = condition.get('type')
+        
+        try:
+            if condition_type == 'time':
+                return self._evaluate_time_condition(condition, context)
+            elif condition_type == 'device':
+                return self._evaluate_device_condition(condition, context)
+            elif condition_type == 'weather':
+                return self._evaluate_weather_condition(condition, context)
+            else:
+                logger.warning(f"Unknown condition type: {condition_type}")
+                return False
                 
-        return results
+        except Exception as e:
+            logger.error(f"Error evaluating {condition_type} condition: {e}")
+            return False
+    
+    def _evaluate_time_condition(self, condition: Dict[str, Any], context: Dict[str, Any]) -> bool:
+        """Evaluate time-based conditions."""
+        current_time = context['time']
         
-    def get_rule(self, rule_id: str) -> Optional[Rule]:
-        """Get rule by ID."""
-        return self._rules.get(rule_id)
+        if 'after' in condition:
+            after_time = time.fromisoformat(condition['after'])
+            if current_time < after_time:
+                return False
         
-    def list_rules(self) -> Dict[str, Rule]:
-        """List all rules."""
-        return self._rules.copy()
+        if 'before' in condition:
+            before_time = time.fromisoformat(condition['before'])
+            if current_time > before_time:
+                return False
         
-    def enable_rule(self, rule_id: str) -> bool:
-        """Enable a rule."""
-        rule = self._rules.get(rule_id)
-        if rule:
-            rule.enabled = True
-            logger.info(f"Enabled rule: {rule.name}")
+        if 'weekdays' in condition:
+            allowed_weekdays = condition['weekdays']
+            if context['weekday'] not in allowed_weekdays:
+                return False
+        
+        return True
+    
+    def _evaluate_device_condition(self, condition: Dict[str, Any], context: Dict[str, Any]) -> bool:
+        """Evaluate device state conditions."""
+        device_name = condition.get('device')
+        expected_state = condition.get('state')
+        
+        if not device_name or expected_state is None:
+            logger.warning(f"Invalid device condition: {condition}")
+            return False
+        
+        current_state = context['devices'].get(device_name)
+        return current_state == expected_state
+    
+    def _evaluate_weather_condition(self, condition: Dict[str, Any], context: Dict[str, Any]) -> bool:
+        """Evaluate weather-based conditions."""
+        if not self.weather_service:
+            logger.warning("Weather condition specified but no weather service configured")
+            return False
+        
+        try:
+            city = condition.get('city', 'London')  # Default city
+            weather_data = self.weather_service.get_current_weather(city)
+            
+            # Check temperature condition
+            if 'temperature' in condition:
+                temp_condition = condition['temperature']
+                current_temp = weather_data['main']['temp']
+                
+                if 'min' in temp_condition and current_temp < temp_condition['min']:
+                    return False
+                if 'max' in temp_condition and current_temp > temp_condition['max']:
+                    return False
+            
+            # Check weather condition (rain, snow, etc.)
+            if 'condition' in condition:
+                weather_condition = weather_data['weather'][0]['main'].lower()
+                expected_condition = condition['condition'].lower()
+                if weather_condition != expected_condition:
+                    return False
+            
             return True
-        return False
+            
+        except WeatherServiceError as e:
+            logger.error(f"Weather service error in condition evaluation: {e}")
+            return False
+    
+    def execute_actions(self, actions: List[Dict[str, Any]]) -> bool:
+        """Execute a list of actions.
         
-    def disable_rule(self, rule_id: str) -> bool:
-        """Disable a rule."""
-        rule = self._rules.get(rule_id)
-        if rule:
-            rule.enabled = False
-            logger.info(f"Disabled rule: {rule.name}")
+        Args:
+            actions: List of action dictionaries
+            
+        Returns:
+            True if all actions executed successfully
+        """
+        if not actions:
             return True
-        return False
+        
+        success = True
+        logger.info(f"Executing {len(actions)} actions")
+        
+        for action in actions:
+            try:
+                action_type = action.get('type')
+                
+                if action_type == 'device':
+                    device_name = action.get('device')
+                    new_state = action.get('state')
+                    
+                    if device_name and new_state is not None:
+                        if self.device_manager.set_device_state(device_name, new_state):
+                            logger.info(f"Set device '{device_name}' to state: {new_state}")
+                        else:
+                            logger.error(f"Failed to set device '{device_name}' to state: {new_state}")
+                            success = False
+                    else:
+                        logger.error(f"Invalid device action: {action}")
+                        success = False
+                else:
+                    logger.warning(f"Unknown action type: {action_type}")
+                    success = False
+                    
+            except Exception as e:
+                logger.error(f"Error executing action {action}: {e}")
+                success = False
+        
+        return success
